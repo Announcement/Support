@@ -1,23 +1,30 @@
 # Support
 
-This repository groups the general `Support` PowerShell helpers with the Windows-specific `SupportWindows` project.
+A single PowerShell module containing `Expand-Directory` and asynchronous recursive CIM namespace discovery.
 
-## Projects
+## Build and import
 
-- `Support` contains general PowerShell cmdlets.
-- `SupportWindows` contains Windows-specific cmdlets, including asynchronous recursive CIM namespace and class inventory.
-
-## Build
+The project writes the module assembly directly to the shallow `bin` folder:
 
 ```powershell
-dotnet build .\Support.slnx
+dotnet build .\Support.csproj
+Import-Module .\Support.psd1
 ```
 
-On Windows, build and import `SupportWindows` to use the CIM inventory cmdlet:
+## Get-CimNamespace
+
+By default, `Get-CimNamespace` emits the `CimInstance` objects returned by CIM's `__NAMESPACE` class. It recursively visits accessible namespaces, running a bounded number of namespace queries concurrently. CIM access and management errors are reported as non-terminating PowerShell errors; inaccessible namespaces are not represented as successfully scanned.
 
 ```powershell
-Import-Module .\SupportWindows\bin\Debug\netstandard2.0\SupportWindows.dll
-Get-Namespaces -Namespace root
+Get-CimNamespace -Namespace root
+Get-CimNamespace -Namespace root -AsString
+Get-CimNamespace -Namespace root -ThrottleLimit 4
 ```
 
-`Get-Namespaces` emits each successfully enumerated namespace path and its `CimClass` objects. Namespace and class query failures are reported as non-terminating PowerShell errors, so accessible areas continue to be inventoried. The command uses the current caller's permissions and does not attempt elevation or access-control bypass.
+The default `CimInstance` output has two PowerShell extended properties for direct pipeline binding: `Namespace` contains that namespace's fully qualified path, and `ClassName` is `*`. This allows the built-in CIM cmdlet to enumerate classes in each discovered namespace:
+
+```powershell
+Get-CimNamespace -Namespace root | Get-CimClass
+```
+
+`-AsString` instead emits only fully qualified namespace paths. `-ThrottleLimit` defaults to 2 and accepts values from 1 through 4. The command uses the current caller's permissions and does not attempt elevation or ACL bypass.

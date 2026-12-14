@@ -7,12 +7,12 @@ using System.Security;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace SupportWindows
+namespace Support
 {
-	[Cmdlet(VerbsCommon.Get, "Namespaces")]
+	[Cmdlet(VerbsCommon.Get, "CimNamespace")]
+	[OutputType(typeof(CimInstance))]
 	[OutputType(typeof(string))]
-	[OutputType(typeof(CimClass))]
-	public sealed class GetNamespacesCommand : PSCmdlet
+	public sealed class GetCimNamespaceCommand : PSCmdlet
 	{
 		private readonly object _cancellationLock = new object();
 		private CancellationTokenSource _cancellation;
@@ -20,6 +20,9 @@ namespace SupportWindows
 
 		[Parameter(Position = 0)]
 		public string Namespace { get; set; } = "root";
+
+		[Parameter]
+		public SwitchParameter AsString { get; set; }
 
 		[Parameter]
 		[ValidateRange(1, 4)]
@@ -98,7 +101,7 @@ namespace SupportWindows
 		{
 			var pendingNamespaces = new Queue<string>();
 			var visitedNamespaces = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-			var activeNamespaces = new Dictionary<Task<NamespaceResult>, string>();
+			var activeNamespaces = new Dictionary<Task<EnumerationResult>, string>();
 			pendingNamespaces.Enqueue(rootNamespace);
 			visitedNamespaces.Add(rootNamespace);
 
@@ -118,11 +121,11 @@ namespace SupportWindows
 					break;
 				}
 
-				Task<NamespaceResult> completedTask = Task.WhenAny(activeNamespaces.Keys).GetAwaiter().GetResult();
+				Task<EnumerationResult> completedTask = Task.WhenAny(activeNamespaces.Keys).GetAwaiter().GetResult();
 				string currentNamespace = activeNamespaces[completedTask];
 				activeNamespaces.Remove(completedTask);
 
-				NamespaceResult result;
+				EnumerationResult result;
 				try
 				{
 					result = completedTask.GetAwaiter().GetResult();
@@ -166,24 +169,21 @@ namespace SupportWindows
 
 		private void ProcessNamespaceResults(
 			string namespaceName,
-			NamespaceResult result,
+			EnumerationResult result,
 			Queue<string> pendingNamespaces,
 			HashSet<string> visitedNamespaces)
 		{
-			ReportEnumerationError(result.ChildNamespaces, namespaceName, "CimNamespaceEnumerationFailed");
-			ReportEnumerationError(result.Classes, namespaceName, "CimClassEnumerationFailed");
-
-			if (result.ChildNamespaces.Error == null)
+			if (result.Error != null)
 			{
-				WriteObject(namespaceName);
+				WriteNamespaceError(result.Error, namespaceName, "CimNamespaceEnumerationFailed");
 			}
 
-			foreach (CimInstance childNamespace in result.ChildNamespaces.Items)
+			foreach (CimInstance namespaceInstance in result.Items)
 			{
 				string childName;
 				try
 				{
-					childName = GetChildNamespaceName(childNamespace);
+					childName = GetChildNamespaceName(namespaceInstance);
 				}
 				catch (Exception exception)
 				{
@@ -205,77 +205,71 @@ namespace SupportWindows
 				{
 					pendingNamespaces.Enqueue(fullName);
 				}
-			}
 
-			foreach (CimClass cimClass in result.Classes.Items)
+				WriteNamespace(namespaceInstance, fullName);
+			}
+		}
+
+		private void WriteNamespace(CimInstance namespaceInstance, string fullName)
+		{
+			if (AsString)
 			{
-				WriteObject(cimClass);
+				WriteObject(fullName);
+				return;
 			}
+
+			PSObject output = PSObject.AsPSObject(namespaceInstance);
+			SetPipelineProperty(output, "Namespace", fullName);
+			SetPipelineProperty(output, "ClassName", "*");
+			WriteObject(output);
 		}
 
-		private void ReportEnumerationError<T>(
-			EnumerationResult<T> result,
-			string namespaceName,
-			string errorId)
+		private static void SetPipelineProperty(PSObject output, string name, object value)
 		{
-			if (result.Error != null)
+			PSNoteProperty existing = output.Properties[name] as PSNoteProperty;
+			if (existing != null)
 			{
-				WriteNamespaceError(result.Error, namespaceName, errorId);
+				existing.Value = value;
+			}
+			else if (output.Properties[name] == null)
+			{
+				output.Properties.Add(new PSNoteProperty(name, value));
+			}
+			else
+			{
+				throw new InvalidOperationException(
+					"The CIM namespace instance already contains a non-note property named '" + name + "'.");
 			}
 		}
 
-		private async Task<NamespaceResult> EnumerateNamespaceAsync(string namespaceName)
-		{
-			Task<EnumerationResult<CimInstance>> childNamespacesTask =
-				EnumerateChildNamespacesAsync(namespaceName);
-			Task<EnumerationResult<CimClass>> classesTask =
-				EnumerateClassesAsync(namespaceName);
-
-			await Task.WhenAll(childNamespacesTask, classesTask).ConfigureAwait(false);
-			return new NamespaceResult(
-				await childNamespacesTask.ConfigureAwait(false),
-				await classesTask.ConfigureAwait(false));
-		}
-
-		private async Task<EnumerationResult<CimInstance>> EnumerateChildNamespacesAsync(string namespaceName)
-		{
-			return await EnumerateAsync(
-				() => _session.EnumerateInstancesAsync(namespaceName, "__NAMESPACE")).ConfigureAwait(false);
-		}
-
-		private async Task<EnumerationResult<CimClass>> EnumerateClassesAsync(string namespaceName)
-		{
-			return await EnumerateAsync(
-				() => _session.EnumerateClassesAsync(namespaceName)).ConfigureAwait(false);
-		}
-
-		private async Task<EnumerationResult<T>> EnumerateAsync<T>(Func<IObservable<T>> startEnumeration)
+		private async Task<EnumerationResult> EnumerateNamespaceAsync(string namespaceName)
 		{
 			try
 			{
-				return await CollectAsync(startEnumeration(), _cancellation.Token).ConfigureAwait(false);
+				return await CollectAsync(
+					_session.EnumerateInstancesAsync(namespaceName, "__NAMESPACE"),
+					_cancellation.Token).ConfigureAwait(false);
 			}
 			catch (OperationCanceledException)
 			{
-				return new EnumerationResult<T>(new List<T>(), null);
+				return new EnumerationResult(new List<CimInstance>(), null);
 			}
 			catch (Exception exception)
 			{
-				return new EnumerationResult<T>(new List<T>(), exception);
+				return new EnumerationResult(new List<CimInstance>(), exception);
 			}
 		}
 
-		private static async Task<EnumerationResult<T>> CollectAsync<T>(
-			IObservable<T> results,
+		private static async Task<EnumerationResult> CollectAsync(
+			IObservable<CimInstance> results,
 			CancellationToken cancellationToken)
 		{
 			cancellationToken.ThrowIfCancellationRequested();
 
-			var completion = new TaskCompletionSource<EnumerationResult<T>>(TaskCreationOptions.RunContinuationsAsynchronously);
-			var collectedResults = new List<T>();
-			var observer = new ResultObserver<T>(
-				collectedResults,
-				completion);
+			var completion = new TaskCompletionSource<EnumerationResult>(
+				TaskCreationOptions.RunContinuationsAsynchronously);
+			var collectedResults = new List<CimInstance>();
+			var observer = new ResultObserver(collectedResults, completion);
 			IDisposable subscription = results.Subscribe(observer);
 
 			try
@@ -332,9 +326,9 @@ namespace SupportWindows
 			return normalized;
 		}
 
-		private static string GetChildNamespaceName(CimInstance childNamespace)
+		private static string GetChildNamespaceName(CimInstance namespaceInstance)
 		{
-			CimProperty nameProperty = childNamespace.CimInstanceProperties["Name"];
+			CimProperty nameProperty = namespaceInstance.CimInstanceProperties["Name"];
 			string name = nameProperty == null ? null : nameProperty.Value as string;
 			if (String.IsNullOrWhiteSpace(name) || name.IndexOf('/') >= 0 || name.IndexOf('\\') >= 0)
 			{
@@ -344,19 +338,21 @@ namespace SupportWindows
 			return name.Trim();
 		}
 
-		private sealed class ResultObserver<T> : IObserver<T>
+		private sealed class ResultObserver : IObserver<CimInstance>
 		{
 			private readonly object _resultsLock = new object();
-			private readonly IList<T> _results;
-			private readonly TaskCompletionSource<EnumerationResult<T>> _completion;
+			private readonly IList<CimInstance> _results;
+			private readonly TaskCompletionSource<EnumerationResult> _completion;
 
-			public ResultObserver(IList<T> results, TaskCompletionSource<EnumerationResult<T>> completion)
+			public ResultObserver(
+				IList<CimInstance> results,
+				TaskCompletionSource<EnumerationResult> completion)
 			{
 				_results = results;
 				_completion = completion;
 			}
 
-			public void OnNext(T value)
+			public void OnNext(CimInstance value)
 			{
 				lock (_resultsLock)
 				{
@@ -368,7 +364,7 @@ namespace SupportWindows
 			{
 				lock (_resultsLock)
 				{
-					_completion.TrySetResult(new EnumerationResult<T>(new List<T>(_results), error));
+					_completion.TrySetResult(new EnumerationResult(new List<CimInstance>(_results), error));
 				}
 			}
 
@@ -376,35 +372,21 @@ namespace SupportWindows
 			{
 				lock (_resultsLock)
 				{
-					_completion.TrySetResult(new EnumerationResult<T>(new List<T>(_results), null));
+					_completion.TrySetResult(new EnumerationResult(new List<CimInstance>(_results), null));
 				}
 			}
 		}
 
-		private sealed class EnumerationResult<T>
+		private sealed class EnumerationResult
 		{
-			public EnumerationResult(IList<T> items, Exception error)
+			public EnumerationResult(IList<CimInstance> items, Exception error)
 			{
 				Items = items;
 				Error = error;
 			}
 
-			public IList<T> Items { get; private set; }
+			public IList<CimInstance> Items { get; private set; }
 			public Exception Error { get; private set; }
-		}
-
-		private sealed class NamespaceResult
-		{
-			public NamespaceResult(
-				EnumerationResult<CimInstance> childNamespaces,
-				EnumerationResult<CimClass> classes)
-			{
-				ChildNamespaces = childNamespaces;
-				Classes = classes;
-			}
-
-			public EnumerationResult<CimInstance> ChildNamespaces { get; private set; }
-			public EnumerationResult<CimClass> Classes { get; private set; }
 		}
 	}
 }
