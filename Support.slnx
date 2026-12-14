@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Support/Support.csproj" />
+  <Project Path="SupportWindows/SupportWindows.csproj" />
+</Solution>
