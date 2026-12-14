@@ -21,6 +21,10 @@ namespace SupportWindows
 		[Parameter(Position = 0)]
 		public string Namespace { get; set; } = "root";
 
+		[Parameter]
+		[ValidateRange(1, 4)]
+		public int ThrottleLimit { get; set; } = 2;
+
 		protected override void BeginProcessing()
 		{
 			base.BeginProcessing();
@@ -94,77 +98,171 @@ namespace SupportWindows
 		{
 			var pendingNamespaces = new Queue<string>();
 			var visitedNamespaces = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			var activeNamespaces = new Dictionary<Task<NamespaceResult>, string>();
 			pendingNamespaces.Enqueue(rootNamespace);
 			visitedNamespaces.Add(rootNamespace);
 
-			while (pendingNamespaces.Count > 0 && !_cancellation.IsCancellationRequested)
+			while ((pendingNamespaces.Count > 0 || activeNamespaces.Count > 0)
+				&& !_cancellation.IsCancellationRequested)
 			{
-				string currentNamespace = pendingNamespaces.Dequeue();
-				Task<EnumerationResult<CimInstance>> childNamespacesTask = EnumerateChildNamespacesAsync(currentNamespace);
-				Task<EnumerationResult<CimClass>> classesTask = EnumerateClassesAsync(currentNamespace);
-
-				EnumerationResult<CimInstance> childNamespaces = GetResultsOrReport(childNamespacesTask, currentNamespace, "CimNamespaceEnumerationFailed");
-				EnumerationResult<CimClass> classes = GetResultsOrReport(classesTask, currentNamespace, "CimClassEnumerationFailed");
-
-				if (childNamespaces != null)
+				while (pendingNamespaces.Count > 0
+					&& activeNamespaces.Count < ThrottleLimit
+					&& !_cancellation.IsCancellationRequested)
 				{
-					if (childNamespaces.Error == null)
-					{
-						WriteObject(currentNamespace);
-					}
-
-					foreach (CimInstance childNamespace in childNamespaces.Items)
-					{
-						string childName;
-						try
-						{
-							childName = GetChildNamespaceName(childNamespace);
-						}
-						catch (Exception exception)
-						{
-							WriteNamespaceError(exception, currentNamespace, "InvalidCimNamespaceResult");
-							continue;
-						}
-
-						if (childName == null)
-						{
-							WriteNamespaceError(
-								new InvalidOperationException("The __NAMESPACE instance did not contain a valid Name property."),
-								currentNamespace,
-								"InvalidCimNamespaceResult");
-							continue;
-						}
-
-						string fullName = currentNamespace + "/" + childName;
-						if (visitedNamespaces.Add(fullName))
-						{
-							pendingNamespaces.Enqueue(fullName);
-						}
-					}
+					string namespaceName = pendingNamespaces.Dequeue();
+					activeNamespaces.Add(EnumerateNamespaceAsync(namespaceName), namespaceName);
 				}
 
-				if (classes != null)
+				if (activeNamespaces.Count == 0)
 				{
-					foreach (CimClass cimClass in classes.Items)
+					break;
+				}
+
+				Task<NamespaceResult> completedTask = Task.WhenAny(activeNamespaces.Keys).GetAwaiter().GetResult();
+				string currentNamespace = activeNamespaces[completedTask];
+				activeNamespaces.Remove(completedTask);
+
+				NamespaceResult result;
+				try
+				{
+					result = completedTask.GetAwaiter().GetResult();
+				}
+				catch (OperationCanceledException)
+				{
+					continue;
+				}
+				catch (Exception exception)
+				{
+					WriteNamespaceError(exception, currentNamespace, "CimNamespaceEnumerationFailed");
+					continue;
+				}
+
+				if (_cancellation.IsCancellationRequested)
+				{
+					break;
+				}
+
+				ProcessNamespaceResults(currentNamespace, result, pendingNamespaces, visitedNamespaces);
+			}
+
+			if (activeNamespaces.Count > 0)
+			{
+				try
+				{
+					Task.WhenAll(activeNamespaces.Keys).GetAwaiter().GetResult();
+				}
+				catch (OperationCanceledException)
+				{
+				}
+				catch (Exception)
+				{
+					if (!_cancellation.IsCancellationRequested)
 					{
-						WriteObject(cimClass);
+						throw;
 					}
 				}
 			}
 		}
 
+		private void ProcessNamespaceResults(
+			string namespaceName,
+			NamespaceResult result,
+			Queue<string> pendingNamespaces,
+			HashSet<string> visitedNamespaces)
+		{
+			ReportEnumerationError(result.ChildNamespaces, namespaceName, "CimNamespaceEnumerationFailed");
+			ReportEnumerationError(result.Classes, namespaceName, "CimClassEnumerationFailed");
+
+			if (result.ChildNamespaces.Error == null)
+			{
+				WriteObject(namespaceName);
+			}
+
+			foreach (CimInstance childNamespace in result.ChildNamespaces.Items)
+			{
+				string childName;
+				try
+				{
+					childName = GetChildNamespaceName(childNamespace);
+				}
+				catch (Exception exception)
+				{
+					WriteNamespaceError(exception, namespaceName, "InvalidCimNamespaceResult");
+					continue;
+				}
+
+				if (childName == null)
+				{
+					WriteNamespaceError(
+						new InvalidOperationException("The __NAMESPACE instance did not contain a valid Name property."),
+						namespaceName,
+						"InvalidCimNamespaceResult");
+					continue;
+				}
+
+				string fullName = namespaceName + "/" + childName;
+				if (visitedNamespaces.Add(fullName))
+				{
+					pendingNamespaces.Enqueue(fullName);
+				}
+			}
+
+			foreach (CimClass cimClass in result.Classes.Items)
+			{
+				WriteObject(cimClass);
+			}
+		}
+
+		private void ReportEnumerationError<T>(
+			EnumerationResult<T> result,
+			string namespaceName,
+			string errorId)
+		{
+			if (result.Error != null)
+			{
+				WriteNamespaceError(result.Error, namespaceName, errorId);
+			}
+		}
+
+		private async Task<NamespaceResult> EnumerateNamespaceAsync(string namespaceName)
+		{
+			Task<EnumerationResult<CimInstance>> childNamespacesTask =
+				EnumerateChildNamespacesAsync(namespaceName);
+			Task<EnumerationResult<CimClass>> classesTask =
+				EnumerateClassesAsync(namespaceName);
+
+			await Task.WhenAll(childNamespacesTask, classesTask).ConfigureAwait(false);
+			return new NamespaceResult(
+				await childNamespacesTask.ConfigureAwait(false),
+				await classesTask.ConfigureAwait(false));
+		}
+
 		private async Task<EnumerationResult<CimInstance>> EnumerateChildNamespacesAsync(string namespaceName)
 		{
-			return await CollectAsync(
-				_session.EnumerateInstancesAsync(namespaceName, "__NAMESPACE"),
-				_cancellation.Token).ConfigureAwait(false);
+			return await EnumerateAsync(
+				() => _session.EnumerateInstancesAsync(namespaceName, "__NAMESPACE")).ConfigureAwait(false);
 		}
 
 		private async Task<EnumerationResult<CimClass>> EnumerateClassesAsync(string namespaceName)
 		{
-			return await CollectAsync(
-				_session.EnumerateClassesAsync(namespaceName),
-				_cancellation.Token).ConfigureAwait(false);
+			return await EnumerateAsync(
+				() => _session.EnumerateClassesAsync(namespaceName)).ConfigureAwait(false);
+		}
+
+		private async Task<EnumerationResult<T>> EnumerateAsync<T>(Func<IObservable<T>> startEnumeration)
+		{
+			try
+			{
+				return await CollectAsync(startEnumeration(), _cancellation.Token).ConfigureAwait(false);
+			}
+			catch (OperationCanceledException)
+			{
+				return new EnumerationResult<T>(new List<T>(), null);
+			}
+			catch (Exception exception)
+			{
+				return new EnumerationResult<T>(new List<T>(), exception);
+			}
 		}
 
 		private static async Task<EnumerationResult<T>> CollectAsync<T>(
@@ -194,38 +292,6 @@ namespace SupportWindows
 			finally
 			{
 				subscription.Dispose();
-			}
-		}
-
-		private EnumerationResult<T> GetResultsOrReport<T>(Task<EnumerationResult<T>> task, string namespaceName, string errorId)
-		{
-			try
-			{
-				EnumerationResult<T> result = task.GetAwaiter().GetResult();
-				if (_cancellation.IsCancellationRequested)
-				{
-					return null;
-				}
-
-				if (result.Error != null)
-				{
-					WriteNamespaceError(result.Error, namespaceName, errorId);
-				}
-
-				return result;
-			}
-			catch (OperationCanceledException)
-			{
-				return null;
-			}
-			catch (Exception exception)
-			{
-				if (!_cancellation.IsCancellationRequested)
-				{
-					WriteNamespaceError(exception, namespaceName, errorId);
-				}
-
-				return null;
 			}
 		}
 
@@ -325,6 +391,20 @@ namespace SupportWindows
 
 			public IList<T> Items { get; private set; }
 			public Exception Error { get; private set; }
+		}
+
+		private sealed class NamespaceResult
+		{
+			public NamespaceResult(
+				EnumerationResult<CimInstance> childNamespaces,
+				EnumerationResult<CimClass> classes)
+			{
+				ChildNamespaces = childNamespaces;
+				Classes = classes;
+			}
+
+			public EnumerationResult<CimInstance> ChildNamespaces { get; private set; }
+			public EnumerationResult<CimClass> Classes { get; private set; }
 		}
 	}
 }
