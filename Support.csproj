@@ -12,6 +12,20 @@
     <PackageReference Include="PowerShellStandard.Library" Version="5.1.1">
       <PrivateAssets>All</PrivateAssets>
     </PackageReference>
+    <PackageReference Include="System.Management" Version="10.0.8">
+      <GeneratePathProperty>true</GeneratePathProperty>
+    </PackageReference>
+    <PackageReference Include="System.CodeDom" Version="10.0.8">
+      <GeneratePathProperty>true</GeneratePathProperty>
+      <PrivateAssets>All</PrivateAssets>
+    </PackageReference>
   </ItemGroup>
+
+  <Target Name="CopySystemManagementRuntimeDependencies" AfterTargets="Build">
+    <Copy
+      SourceFiles="$(PkgSystem_Management)\lib\netstandard2.0\System.Management.dll;$(PkgSystem_CodeDom)\lib\netstandard2.0\System.CodeDom.dll"
+      DestinationFolder="$(OutputPath)"
+      SkipUnchangedFiles="true" />
+  </Target>
 
 </Project>
